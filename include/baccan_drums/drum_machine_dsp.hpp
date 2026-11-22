@@ -592,6 +592,10 @@ private:
                 v.active = false;
             }
             break;
+        case baccan::audio::NoteEventType::PitchBend:
+        case baccan::audio::NoteEventType::ControlChange:
+        case baccan::audio::NoteEventType::NoteTuning:
+            break; // drum pads have no pitch, tuning or sustain controllers
         }
     }
 
