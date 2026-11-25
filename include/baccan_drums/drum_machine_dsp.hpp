@@ -7,6 +7,7 @@
 
 #include "audio/devices/device.hpp"
 #include "core/project_model.hpp"
+#include "core/spsc_queue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,9 +43,28 @@ enum DrumParamId : std::uint8_t {
     kDrive       = 17,
     kMasterTone  = 18,
     kMasterGain  = 19,
-    kParamCount  = 20,
+    kKitParamCount = 20, ///< synth voice parameters (ids 0..19): what a factory kit sets
+    kParamCount  = 84,   ///< plus 4 sample playback parameters for each of the 16 pads
 };
 // NOLINTEND(readability-identifier-naming)
+
+inline constexpr std::uint32_t kDrumPadCount = 16;
+
+/// Sample playback parameters of one pad (used only while the pad holds a sample). Parameter id =
+/// `pad_param_id(pad, which)`.
+enum class PadParam : std::uint8_t {
+    Gain  = 0, ///< -24 .. +24 dB (0.5 = 0 dB)
+    Tune  = 1, ///< -24 .. +24 semitones (0.5 = original pitch)
+    Start = 2, ///< start position, 0 .. 100 % of the sample
+    Decay = 3, ///< fade-out time 10 ms .. 8 s; 1.0 = the whole sample ("Full")
+};
+inline constexpr std::uint32_t kPadParamsPerPad = 4;
+static_assert(kParamCount == kKitParamCount + kDrumPadCount * kPadParamsPerPad);
+
+[[nodiscard]] constexpr std::uint32_t pad_param_id(std::uint32_t pad, PadParam which) noexcept {
+    return static_cast<std::uint32_t>(kKitParamCount) + pad * kPadParamsPerPad +
+           static_cast<std::uint32_t>(which);
+}
 
 struct DrumParamDescriptor {
     std::uint32_t id{};
@@ -52,7 +72,19 @@ struct DrumParamDescriptor {
     const char*   unit{""};
     float         default_norm{0.0F};
     const char*   group{"General"};
+    std::int16_t  pad{-1}; ///< pad a sample playback parameter belongs to, -1 for the others
 };
+
+// One literal per name so that the table stays constexpr; the names follow `pad_name()`.
+#define BACCAN_DRUM_PAD_PARAMS(index, label)                                                        \
+    {pad_param_id(index, PadParam::Gain), label " Sample Gain", "dB", 0.5F, "PAD SAMPLE: " label,   \
+     index},                                                                                        \
+    {pad_param_id(index, PadParam::Tune), label " Sample Tune", "st", 0.5F, "PAD SAMPLE: " label,   \
+     index},                                                                                        \
+    {pad_param_id(index, PadParam::Start), label " Sample Start", "%", 0.0F,                        \
+     "PAD SAMPLE: " label, index},                                                                  \
+    {pad_param_id(index, PadParam::Decay), label " Sample Decay", "ms", 1.0F,                       \
+     "PAD SAMPLE: " label, index}
 
 inline constexpr std::array<DrumParamDescriptor, kParamCount> kDrumParamDescriptors{{
     {kKickPitch,   "Kick Pitch",   "Hz", 0.30F, "KICK"},
@@ -75,11 +107,29 @@ inline constexpr std::array<DrumParamDescriptor, kParamCount> kDrumParamDescript
     {kDrive,       "Drive",        "%",  0.15F, "MASTER"},
     {kMasterTone,  "Master Tone",  "Hz", 0.85F, "MASTER"},
     {kMasterGain,  "Master Gain",  "dB", 0.75F, "MASTER"},
+    BACCAN_DRUM_PAD_PARAMS(0, "Kick"),
+    BACCAN_DRUM_PAD_PARAMS(1, "Rimshot"),
+    BACCAN_DRUM_PAD_PARAMS(2, "Analog Snare"),
+    BACCAN_DRUM_PAD_PARAMS(3, "Hand Clap"),
+    BACCAN_DRUM_PAD_PARAMS(4, "Electric Snare"),
+    BACCAN_DRUM_PAD_PARAMS(5, "Low Tom"),
+    BACCAN_DRUM_PAD_PARAMS(6, "Closed Hat"),
+    BACCAN_DRUM_PAD_PARAMS(7, "Mid Tom"),
+    BACCAN_DRUM_PAD_PARAMS(8, "Pedal Hat"),
+    BACCAN_DRUM_PAD_PARAMS(9, "High Tom"),
+    BACCAN_DRUM_PAD_PARAMS(10, "Open Hat"),
+    BACCAN_DRUM_PAD_PARAMS(11, "Crash Cymbal"),
+    BACCAN_DRUM_PAD_PARAMS(12, "Ride Cymbal"),
+    BACCAN_DRUM_PAD_PARAMS(13, "Cowbell"),
+    BACCAN_DRUM_PAD_PARAMS(14, "Conga"),
+    BACCAN_DRUM_PAD_PARAMS(15, "Shaker"),
 }};
+
+#undef BACCAN_DRUM_PAD_PARAMS
 
 struct DrumKitPreset {
     const char*                     name{""};
-    std::array<float, kParamCount>  values{};
+    std::array<float, kKitParamCount> values{}; ///< pad sample parameters are left alone
 };
 
 inline constexpr std::array<DrumKitPreset, 4> kDrumFactoryKits{{
@@ -108,12 +158,19 @@ inline constexpr std::array<DrumKitPreset, 4> kDrumFactoryKits{{
 /// Baccan 16-Pad Drum Machine & Sampler (`baccan.drums`).
 ///
 /// 16 polyphonic synthesized drum voices mapped to GM MIDI notes 36..51 (with modulo
-/// wrapping for all other MIDI keys), optional per-pad WAV sample slots, closed/pedal
-/// hi-hat choking of open hi-hat, master Drive soft-clipper, 1-pole Master Tone filter,
-/// and 4 factory drum kits.
+/// wrapping for all other MIDI keys), optional per-pad sample slots (a pad that holds a sample
+/// plays it instead of its synth voice), closed/pedal hi-hat choking of open hi-hat, master Drive
+/// soft-clipper, 1-pole Master Tone filter, and 4 factory drum kits. Samples go through the group
+/// level of their pad and through the master section, like the synth voices.
+///
+/// Sample slots are safe to change while the device is processing: `set_sample_slot()` publishes an
+/// immutable holder through an atomic pointer, the audio thread adopts it at the start of the next
+/// block (stopping the voices that played the old audio) and hands the old holder back through a
+/// lock-free queue, which a non-real-time thread empties. The audio thread never allocates, frees or
+/// locks.
 class BaccanDrums final : public baccan::audio::AudioDevice {
 public:
-    static constexpr std::size_t  kNumPads     = 16;
+    static constexpr std::size_t  kNumPads     = kDrumPadCount;
     static constexpr std::size_t  kMaxVoices   = 16;
     static constexpr std::uint8_t kBaseMidiKey = 36;
 
@@ -124,7 +181,13 @@ public:
         activate(48000.0, 1024);
     }
 
-    ~BaccanDrums() override = default;
+    ~BaccanDrums() override {
+        collect_retired_samples();
+        for (std::size_t pad = 0; pad < kNumPads; ++pad) {
+            delete pending_[pad].exchange(nullptr, std::memory_order_acq_rel);
+            delete active_[pad];
+        }
+    }
 
     [[nodiscard]] const char* id() const noexcept override { return "baccan.drums"; }
     [[nodiscard]] const char* name() const noexcept override { return "Baccan Drum Machine"; }
@@ -152,7 +215,7 @@ public:
     [[nodiscard]] baccan::audio::ParamInfo param_info(std::uint32_t index) const noexcept override {
         if (index < kParamCount) {
             const auto& d = kDrumParamDescriptors[index];
-            return baccan::audio::ParamInfo{d.id, d.name, d.unit, d.default_norm, d.group};
+            return baccan::audio::ParamInfo{d.id, d.name, d.unit, d.default_norm, d.group, d.pad};
         }
         return {};
     }
@@ -205,7 +268,12 @@ public:
             std::snprintf(buf, buf_size, "%+.1f dB", static_cast<double>(map_master_gain_db(n)));
             break;
         default:
-            std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(n * 100.0F));
+            if (param_id >= kKitParamCount && param_id < kParamCount) {
+                format_pad_param(static_cast<PadParam>((param_id - kKitParamCount) % kPadParamsPerPad),
+                                 n, buf, buf_size);
+            } else {
+                std::snprintf(buf, buf_size, "%.0f %%", static_cast<double>(n * 100.0F));
+            }
             break;
         }
     }
@@ -226,33 +294,56 @@ public:
             return false;
         }
         const auto& kit = kDrumFactoryKits[index];
-        for (std::uint32_t i = 0; i < kParamCount; ++i) {
+        for (std::uint32_t i = 0; i < kKitParamCount; ++i) {
             set_param_normalized(i, kit.values[i]);
         }
         return true;
     }
 
-    /// Assigns an optional preloaded WAV sample buffer to a pad [0..15] (non-RT thread).
-    void set_pad_sample(std::uint8_t pad_index,
-                        std::shared_ptr<const core::AudioClipBuffer> buffer) noexcept {
-        if (pad_index < kNumPads) {
-            pad_samples_[pad_index] = std::move(buffer);
-        }
+    // ---- Pad samples (host sample slots) --------------------------------------------------------
+    [[nodiscard]] std::uint32_t sample_slot_count() const noexcept override { return kDrumPadCount; }
+
+    [[nodiscard]] const char* sample_slot_name(std::uint32_t slot) const noexcept override {
+        return slot < kNumPads ? pad_name(static_cast<std::uint8_t>(slot)) : "";
     }
 
-    /// Clears any custom WAV sample assigned to `pad_index` (reverts to synth voice).
-    void clear_pad_sample(std::uint8_t pad_index) noexcept {
-        if (pad_index < kNumPads) {
-            pad_samples_[pad_index].reset();
-        }
+    [[nodiscard]] std::uint8_t sample_slot_key(std::uint32_t slot) const noexcept override {
+        return static_cast<std::uint8_t>(kBaseMidiKey + (slot < kNumPads ? slot : 0U));
     }
 
-    [[nodiscard]] std::shared_ptr<const core::AudioClipBuffer> pad_sample(
-        std::uint8_t pad_index) const noexcept {
-        if (pad_index < kNumPads) {
-            return pad_samples_[pad_index];
+    /// Non-RT (one thread at a time): assigns the audio of a pad, or clears it with a null or empty
+    /// buffer (the synth voice plays again). Safe while `process()` runs on the audio thread, and a
+    /// no-op when the pad already holds `buffer`.
+    void set_sample_slot(std::uint32_t slot,
+                         std::shared_ptr<const core::AudioClipBuffer> buffer) override {
+        if (slot >= kNumPads) {
+            return;
         }
-        return nullptr;
+        collect_retired_samples();
+        if (buffer != nullptr && buffer->frame_count() == 0U) {
+            buffer.reset();
+        }
+        if (buffer == published_[slot]) {
+            return;
+        }
+        published_[slot] = buffer;
+        auto* next = new PadHolder{std::move(buffer)};
+        // A holder still pending was never seen by the audio thread: it is ours to delete.
+        delete pending_[slot].exchange(next, std::memory_order_acq_rel);
+    }
+
+    /// Non-RT: the audio last assigned to a pad (null = synth voice).
+    [[nodiscard]] std::shared_ptr<const core::AudioClipBuffer> sample_slot(
+        std::uint32_t slot) const noexcept override {
+        return slot < kNumPads ? published_[slot] : nullptr;
+    }
+
+    /// Non-RT: frees the holders the audio thread has let go of (also done by `set_sample_slot`).
+    void collect_retired_samples() noexcept {
+        PadHolder* holder = nullptr;
+        while (retired_.try_pop(holder)) {
+            delete holder;
+        }
     }
 
     [[nodiscard]] static constexpr const char* pad_name(std::uint8_t pad_index) noexcept {
@@ -305,6 +396,23 @@ public:
             (ctx.sample_rate > 1000.0) ? ctx.sample_rate : sample_rate_);
         const float dt = 1.0F / sr;
 
+        adopt_pending_samples_rt();
+
+        std::array<PadPlayback, kNumPads> pad_play;
+        for (std::uint32_t pad = 0; pad < kDrumPadCount; ++pad) {
+            const auto value = [this, pad](PadParam which) noexcept {
+                return params_[pad_param_id(pad, which)].load(std::memory_order_relaxed);
+            };
+            PadPlayback& pp = pad_play[pad];
+            pp.gain = db_to_linear(map_pad_gain_db(value(PadParam::Gain)));
+            pp.rate = std::pow(2.0F, map_pad_tune_st(value(PadParam::Tune)) / 12.0F);
+            const float decay = value(PadParam::Decay);
+            // time to fall by 60 dB
+            pp.decay_coeff = decay >= kFullDecay
+                                 ? 1.0F
+                                 : std::exp((-6.9077553F * dt) / (map_pad_decay_ms(decay) * 0.001F));
+        }
+
         const float kick_pitch_hz = map_kick_pitch_hz(params_[kKickPitch].load(std::memory_order_relaxed));
         const float kick_decay_s  = map_decay_ms(params_[kKickDecay].load(std::memory_order_relaxed), 80.0F, 1200.0F) * 0.001F;
         const float kick_punch    = params_[kKickPunch].load(std::memory_order_relaxed);
@@ -345,6 +453,7 @@ public:
             tom_tune_hz, tom_decay_s,
             sr, dt, choke_coeff,
         };
+        const float gain_coeff = 1.0F - std::exp(-dt / 0.004F);
 
         std::uint32_t event_idx = 0;
         for (std::uint32_t frame = 0; frame < ctx.nframes; ++frame) {
@@ -370,7 +479,7 @@ public:
                 float sig_r = 0.0F;
 
                 if (v.sample_ptr != nullptr) {
-                    render_sample_voice(v, synth_p, sig_l, sig_r);
+                    render_sample_voice(v, synth_p, pad_play[v.pad], gain_coeff, sig_l, sig_r);
                 } else {
                     const float mono = render_synth_voice(v, synth_p);
                     const float pan  = kPadPan[v.pad];
@@ -445,8 +554,25 @@ private:
         float                             bp_ic2{0.0F};
         const core::AudioClipBuffer*      sample_ptr{nullptr};
         double                            sample_pos{0.0};
-        double                            sample_step{1.0};
+        double                            sample_step{1.0};   ///< source frames per output frame, untuned
+        float                             sample_env{1.0F};   ///< pad decay envelope
+        float                             sample_gain{-1.0F}; ///< smoothed pad gain (< 0 = not set)
+        float                             sample_fade{1.0F};  ///< short fade-in after a start offset
     };
+
+    /// Immutable once published: what one pad plays.
+    struct PadHolder {
+        std::shared_ptr<const core::AudioClipBuffer> buffer;
+    };
+
+    /// Per-block sample playback settings of one pad.
+    struct PadPlayback {
+        float gain{1.0F};
+        float rate{1.0F};
+        float decay_coeff{1.0F};
+    };
+
+    static constexpr float kFullDecay = 0.999F;
 
     struct SynthParams {
         float kick_pitch_hz{57.0F};
@@ -487,6 +613,39 @@ private:
 
     [[nodiscard]] static float map_master_gain_db(float norm) noexcept {
         return -24.0F + 32.0F * std::clamp(norm, 0.0F, 1.0F);
+    }
+
+    [[nodiscard]] static float map_pad_gain_db(float norm) noexcept {
+        return -24.0F + 48.0F * std::clamp(norm, 0.0F, 1.0F);
+    }
+
+    [[nodiscard]] static float map_pad_tune_st(float norm) noexcept {
+        return -24.0F + 48.0F * std::clamp(norm, 0.0F, 1.0F);
+    }
+
+    [[nodiscard]] static float map_pad_decay_ms(float norm) noexcept {
+        return 10.0F * std::pow(800.0F, std::clamp(norm, 0.0F, 1.0F));
+    }
+
+    static void format_pad_param(PadParam which, float n, char* buf, std::size_t buf_size) noexcept {
+        switch (which) {
+        case PadParam::Gain:
+            std::snprintf(buf, buf_size, "%+.1f dB", static_cast<double>(map_pad_gain_db(n)));
+            break;
+        case PadParam::Tune:
+            std::snprintf(buf, buf_size, "%+.2f st", static_cast<double>(map_pad_tune_st(n)));
+            break;
+        case PadParam::Start:
+            std::snprintf(buf, buf_size, "%.1f %%", static_cast<double>(n * 100.0F));
+            break;
+        case PadParam::Decay:
+            if (n >= kFullDecay) {
+                std::snprintf(buf, buf_size, "%s", "Full");
+            } else {
+                std::snprintf(buf, buf_size, "%.0f ms", static_cast<double>(map_pad_decay_ms(n)));
+            }
+            break;
+        }
     }
 
     [[nodiscard]] static float db_to_linear(float db) noexcept {
@@ -595,7 +754,8 @@ private:
         case baccan::audio::NoteEventType::PitchBend:
         case baccan::audio::NoteEventType::ControlChange:
         case baccan::audio::NoteEventType::NoteTuning:
-            break; // drum pads have no pitch, tuning or sustain controllers
+        case baccan::audio::NoteEventType::ChannelPressure:
+            break; // drum pads have no pitch, tuning, pressure or sustain controllers
         }
     }
 
@@ -634,16 +794,51 @@ private:
         slot->pitch_env   = 1.0F;
         slot->click_env   = 1.0F;
 
-        const core::AudioClipBuffer* buf = pad_samples_[pad].get();
+        const core::AudioClipBuffer* buf =
+            active_[pad] != nullptr ? active_[pad]->buffer.get() : nullptr;
         if (buf != nullptr && buf->frame_count() > 0U) {
             slot->sample_ptr  = buf;
             const double b_sr = (buf->sample_rate > 0U) ? static_cast<double>(buf->sample_rate) : 48000.0;
             slot->sample_step = b_sr / sample_rate_;
+            const float start = std::clamp(
+                params_[pad_param_id(pad, PadParam::Start)].load(std::memory_order_relaxed), 0.0F, 1.0F);
+            if (start > 0.0F) {
+                const auto last = static_cast<double>(buf->frame_count() - 1U);
+                slot->sample_pos =
+                    std::min(std::floor(static_cast<double>(start) * static_cast<double>(buf->frame_count())), last);
+                slot->sample_fade = 0.0F;
+            }
         }
     }
 
-    static void render_sample_voice(Voice& v, const SynthParams& p,
-                                    float& out_l, float& out_r) noexcept {
+    /// RT: takes the sample slots published since the last block.
+    void adopt_pending_samples_rt() noexcept {
+        for (std::size_t pad = 0; pad < kNumPads; ++pad) {
+            if (pending_[pad].load(std::memory_order_relaxed) == nullptr) {
+                continue;
+            }
+            if (retired_.size_approx() >= retired_.capacity()) {
+                break; // nowhere to hand the old holder: keep playing it, adopt in a later block
+            }
+            PadHolder* next = pending_[pad].exchange(nullptr, std::memory_order_acq_rel);
+            if (next == nullptr) {
+                continue;
+            }
+            for (Voice& v : voices_) {
+                if (v.pad == pad && v.sample_ptr != nullptr && v.sample_ptr != next->buffer.get()) {
+                    v = Voice{}; // it was reading audio that is about to be released
+                }
+            }
+            PadHolder* old = active_[pad];
+            active_[pad]   = next;
+            if (old != nullptr) {
+                (void)retired_.try_push(old); // room checked above; this thread is the only producer
+            }
+        }
+    }
+
+    static void render_sample_voice(Voice& v, const SynthParams& p, const PadPlayback& pad,
+                                    float gain_coeff, float& out_l, float& out_r) noexcept {
         const std::size_t frames = v.sample_ptr->frame_count();
         if (frames == 0U || v.sample_pos >= static_cast<double>(frames)) {
             v.active = false;
@@ -657,9 +852,21 @@ private:
         const float r0        = v.sample_ptr->samples_r[i0];
         const float r1        = v.sample_ptr->samples_r[i1];
 
-        out_l = l0 + frac * (l1 - l0);
-        out_r = r0 + frac * (r1 - r0);
+        v.sample_gain = v.sample_gain < 0.0F ? pad.gain
+                                             : v.sample_gain + gain_coeff * (pad.gain - v.sample_gain);
+        const float level = v.sample_gain * v.sample_env * v.sample_fade;
+        out_l = (l0 + frac * (l1 - l0)) * level;
+        out_r = (r0 + frac * (r1 - r0)) * level;
 
+        if (v.sample_fade < 1.0F) {
+            v.sample_fade = std::min(1.0F, v.sample_fade + p.dt * 1000.0F); // 1 ms
+        }
+        if (pad.decay_coeff < 1.0F) {
+            v.sample_env *= pad.decay_coeff;
+            if (v.sample_env < 1.0e-4F) {
+                v.active = false;
+            }
+        }
         if (v.choking) {
             out_l *= v.amp_env;
             out_r *= v.amp_env;
@@ -669,7 +876,7 @@ private:
             }
         }
 
-        v.sample_pos += v.sample_step;
+        v.sample_pos += v.sample_step * static_cast<double>(pad.rate);
         if (v.sample_pos >= static_cast<double>(frames)) {
             v.active = false;
         }
@@ -830,7 +1037,12 @@ private:
     float                                                     master_lp_r_{0.0F};
     std::array<Voice, kMaxVoices>                             voices_{};
     std::array<std::atomic<float>, kParamCount>               params_{};
-    std::array<std::shared_ptr<const core::AudioClipBuffer>, kNumPads> pad_samples_{};
+    // Pad samples: `published_` is the non-RT view, `pending_` the hand-over, `active_` belongs to
+    // the audio thread and `retired_` returns what it dropped.
+    std::array<std::shared_ptr<const core::AudioClipBuffer>, kNumPads> published_{};
+    std::array<std::atomic<PadHolder*>, kNumPads>             pending_{};
+    std::array<PadHolder*, kNumPads>                          active_{};
+    core::SpscQueue<PadHolder*, 64>                           retired_;
     baccan::audio::OnePoleSmoother                            gain_smoother_;
 };
 

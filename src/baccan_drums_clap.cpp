@@ -17,7 +17,7 @@ namespace {
 
 struct ClapDrumsStateBlob {
     std::uint32_t                             magic{0x42434452U}; // "BCDR"
-    std::array<float, baccan::drums::kParamCount> params{};
+    std::array<float, baccan::drums::kKitParamCount> params{};
 };
 
 struct ClapDrumsWrapper {
@@ -43,7 +43,7 @@ constexpr clap_plugin_descriptor_t kDescriptor = {
     .url          = "https://github.com/baccan-audio/baccan-drums",
     .manual_url   = "",
     .support_url  = "",
-    .version      = "0.2.0",
+    .version      = "0.3.0",
     .description  = "16-pad Drum Machine & Sampler with 4 factory kits",
     .features     = kFeatures,
 };
@@ -51,7 +51,7 @@ constexpr clap_plugin_descriptor_t kDescriptor = {
 // ---- Params extension -------------------------------------------------------
 
 std::uint32_t params_count(const clap_plugin_t* /*plugin*/) noexcept {
-    return baccan::drums::kParamCount;
+    return baccan::drums::kKitParamCount;
 }
 
 bool params_get_info(
@@ -59,7 +59,7 @@ bool params_get_info(
     std::uint32_t        param_index,
     clap_param_info_t*   param_info) noexcept {
     const auto* self = static_cast<const ClapDrumsWrapper*>(plugin->plugin_data);
-    if (self == nullptr || param_info == nullptr || param_index >= self->dsp.param_count()) {
+    if (self == nullptr || param_info == nullptr || param_index >= baccan::drums::kKitParamCount) {
         return false;
     }
     const auto info = self->dsp.param_info(param_index);
@@ -79,7 +79,7 @@ bool params_get_value(
     clap_id              param_id,
     double*              out_value) noexcept {
     const auto* self = static_cast<const ClapDrumsWrapper*>(plugin->plugin_data);
-    if (self == nullptr || out_value == nullptr || param_id >= self->dsp.param_count()) {
+    if (self == nullptr || out_value == nullptr || param_id >= baccan::drums::kKitParamCount) {
         return false;
     }
     *out_value = static_cast<double>(self->dsp.get_param_normalized(param_id));
@@ -94,7 +94,7 @@ bool params_value_to_text(
     std::uint32_t        out_buffer_capacity) noexcept {
     const auto* self = static_cast<const ClapDrumsWrapper*>(plugin->plugin_data);
     if (self == nullptr || out_buffer == nullptr || out_buffer_capacity == 0U ||
-        param_id >= self->dsp.param_count()) {
+        param_id >= baccan::drums::kKitParamCount) {
         return false;
     }
     self->dsp.format_param(param_id, static_cast<float>(value), out_buffer, out_buffer_capacity);
@@ -201,7 +201,7 @@ bool state_save(const clap_plugin_t* plugin, const clap_ostream_t* stream) noexc
         return false;
     }
     ClapDrumsStateBlob blob{};
-    for (std::uint32_t i = 0; i < baccan::drums::kParamCount; ++i) {
+    for (std::uint32_t i = 0; i < baccan::drums::kKitParamCount; ++i) {
         blob.params[i] = self->dsp.get_param_normalized(i);
     }
     const auto written = stream->write(stream, &blob, sizeof(blob));
@@ -218,7 +218,7 @@ bool state_load(const clap_plugin_t* plugin, const clap_istream_t* stream) noexc
     if (!std::cmp_equal(read_bytes, sizeof(blob)) || blob.magic != 0x42434452U) {
         return false;
     }
-    for (std::uint32_t i = 0; i < baccan::drums::kParamCount; ++i) {
+    for (std::uint32_t i = 0; i < baccan::drums::kKitParamCount; ++i) {
         self->dsp.set_param_normalized(i, blob.params[i]);
     }
     return true;

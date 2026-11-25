@@ -5,7 +5,7 @@ First-party 16-pad analog drum synthesizer & WAV sample drum machine for **Bacca
 ## Features
 
 - **16 Polyphonic Drum Voices (GM MIDI 36–51)**: synthesized drum engines with deterministic xorshift32 noise, closed/pedal hi-hat choking of the open hi-hat, subtle stereo panning, and modulo wrapping so every MIDI key (`0..127`) triggers a drum cleanly.
-- **Optional Per-Pad WAV Sample Slots**: any pad (`0..15`) can hold a preloaded stereo `AudioClipBuffer` played back with linear interpolation and sample-rate conversion at zero real-time heap allocations.
+- **Per-Pad Sample Slots** (built into Baccan Studio; not available in the standalone `.clap`): any pad (`0..15`) can hold a preloaded stereo `AudioClipBuffer` that replaces its synth voice, played with linear interpolation and sample-rate conversion. The audio can be changed while the plugin processes (`set_sample_slot`): immutable holders are handed over atomically and returned through a lock-free queue, so the audio thread never allocates, frees or locks.
 - **Master Bus Shaping**: soft-clipping `tanh` Drive, 1-pole Master Tone low-pass filter, and smoothed Master Gain.
 - **4 Factory Kits**: *Classic 808 Analog*, *Punchy 909 Club*, *Lo-Fi Dusty Kit*, and *Industrial Crunch*.
 - **100 % AI / MCP & CLI Controllable**: every parameter and factory kit is self-describing and controllable via the Baccan Studio MCP JSON-RPC 2.0 server and `tools/baccan_ctl.py`.
@@ -31,7 +31,7 @@ First-party 16-pad analog drum synthesizer & WAV sample drum machine for **Bacca
 | 14 | 50 | Conga | Pitch-bent resonant sine + hand slap transient |
 | 15 | 51 | Shaker | Soft-attack high-passed noise percussive shaker |
 
-## Parameters (20)
+## Parameters (84, 20 in the CLAP build)
 
 | ID | Name | Slug | Group | Unit |
 | --- | --- | --- | --- | --- |
@@ -56,12 +56,25 @@ First-party 16-pad analog drum synthesizer & WAV sample drum machine for **Bacca
 | 18 | Master Tone | `master_tone` | `MASTER` | `Hz` |
 | 19 | Master Gain | `master_gain` | `MASTER` | `dB` |
 
+### Pad sample parameters (IDs 20–83, built into Baccan Studio)
+
+Parameter `20 + pad * 4 + n`, named after the pad (for example `Kick Sample Gain`, slug `kick_sample_gain`), group `PAD SAMPLE: <pad>`. They act only on a pad that holds a sample.
+
+| n | Name suffix | Range | Default |
+| --- | --- | --- | --- |
+| 0 | Sample Gain | -24 .. +24 dB | 0 dB |
+| 1 | Sample Tune | -24 .. +24 semitones (changes length too) | 0 |
+| 2 | Sample Start | 0 .. 100 % of the sample (1 ms fade-in when above 0) | 0 % |
+| 3 | Sample Decay | 10 ms .. 8 s to -60 dB, or `Full` | Full |
+
+Samples pass through the pad group's level and the master section. Factory kits set parameters 0–19 only.
+
 ## AI / MCP & CLI Control
 
 `baccan-drums` conforms to the Baccan First-Party AI Control Standard:
 
 - Every parameter exposes `id`, `name`, `slug`, `group`, `unit`, `default_normalized`, and lock-free formatted display values.
-- All 4 factory kits and all 20 parameters are inspectable via `baccan://plugins/catalog` and `baccan://plugins/{instance_id}/parameters`, and controllable via `plugin_set_param`, `plugin_set_params_batch`, `plugin_load_preset`, and `tools/baccan_ctl.py` with full `CommandBus` Undo/Redo support.
+- All 4 factory kits and all parameters are inspectable via `baccan://plugins/catalog` and `baccan://plugins/{instance_id}/parameters`, and controllable via `plugin_set_param`, `plugin_set_params_batch`, `plugin_load_preset`, and `tools/baccan_ctl.py` with full `CommandBus` Undo/Redo support.
 
 ## License
 
