@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(baccan-drums
-    VERSION 0.3.0
+    VERSION 0.1.0
     DESCRIPTION "Baccan 16-Pad Drum Machine & Sampler (First-Party Baccan Audio Plugin)"
     HOMEPAGE_URL "https://github.com/baccan-audio/baccan-drums"
     LANGUAGES CXX)
